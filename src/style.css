@@ -1,0 +1,94 @@
+:root {
+  --bg: #0f1412;
+  --bg-raised: #131a17;
+  --panel: rgba(24, 32, 28, 0.82);
+  --line: rgba(232, 226, 205, 0.1);
+  --line-strong: rgba(232, 226, 205, 0.22);
+  --text: #ece6d6;
+  --muted: #9a9c8e;
+  --accent: #e8b04b;
+  --danger: #f07a63;
+  --display: 'Iowan Old Style', 'Songti SC', 'Noto Serif CJK SC', Georgia, serif;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  background:
+    radial-gradient(1100px 620px at 12% -8%, rgba(64, 92, 76, 0.32), transparent 62%),
+    radial-gradient(900px 500px at 96% 4%, rgba(120, 92, 48, 0.16), transparent 58%),
+    var(--bg);
+  color: var(--text);
+  font-family: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC',
+    system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.35;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+}
+
+#app {
+  position: relative;
+  z-index: 1;
+}
+
+::selection {
+  background: rgba(232, 176, 75, 0.3);
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid rgba(232, 176, 75, 0.6);
+  outline-offset: 1px;
+}
+
+*::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(232, 226, 205, 0.16);
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+input[type='number']::-webkit-inner-spin-button {
+  opacity: 0.35;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
