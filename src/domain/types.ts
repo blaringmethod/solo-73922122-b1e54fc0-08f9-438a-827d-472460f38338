@@ -92,6 +92,44 @@ export interface CandidateSweep {
   recommendedReason: string
 }
 
+/**
+ * 一轮候选表的骨架：要查哪些拍、按什么顺序查。
+ * 骨架只依赖阵容与设置，生成后逐拍核验（见 SweepRunner）。
+ */
+export interface SweepPlan {
+  dancerId: string
+  walkCues: number
+  originalCue: number
+  /** 所有能按时到位的整数起步拍（升序）。 */
+  onTimeCues: number[]
+  /** 核验顺序：原拍优先，其次晚拍由近到远，最后早拍由近到远。 */
+  order: number[]
+}
+
+/**
+ * 渐进核验中的候选表视图：已查的拍给出结论，未查的拍标记待查。
+ * 建议拍一旦开放（首个合格拍且顺序在前的都已排除）即可预演，
+ * 其余候选继续核验；全部查完且没有合格拍时才算无解。
+ */
+export interface ProgressiveSweep {
+  plan: SweepPlan
+  /** 已核验的候选（按 candidateCue 升序）。 */
+  analyses: CandidateAnalysis[]
+  /** 尚未核验的候选拍（升序），界面显示「待查」。 */
+  pendingCues: number[]
+  verifiedCount: number
+  totalCount: number
+  /** 全部候选都核验完。 */
+  done: boolean
+  /** 当前已开放预演的建议拍；尚未开放为 null。 */
+  recommendedCue: number | null
+  recommendedReason: string
+  /** 已核验且全部通过的候选拍（升序）。 */
+  safeCues: number[]
+  /** 全部查完且没有合格拍（此时才报无解）。 */
+  exhausted: boolean
+}
+
 export interface ConfirmationResult {
   ok: boolean
   /** 确认时的候选与最新走位。 */

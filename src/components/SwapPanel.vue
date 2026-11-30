@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { CandidateAnalysis, CandidateSweep, ConfirmationResult, DancerSpec } from '../domain/types'
+import type { CandidateAnalysis, ConfirmationResult, DancerSpec, ProgressiveSweep } from '../domain/types'
 import { formatCue, formatMeters } from '../domain/engine'
 
 const props = defineProps<{
   dancers: DancerSpec[]
   selectedId: string
-  sweep: CandidateSweep | null
+  sweep: ProgressiveSweep | null
   activeCandidate: number | null
   previewing: boolean
   confirmation: ConfirmationResult | null
@@ -27,10 +27,11 @@ const emit = defineEmits<{
 
 const target = computed(() => props.dancers.find((d) => d.id === props.selectedId) ?? null)
 
-const grid = computed(() => props.sweep?.analyses ?? [])
+/** 候选表骨架（含待查拍）；已核验的结论按拍号另查。 */
+const grid = computed(() => props.sweep?.plan.onTimeCues ?? [])
 
 function analysis(cue: number): CandidateAnalysis | undefined {
-  return grid.value.find((a) => a.candidateCue === cue)
+  return props.sweep?.analyses.find((a) => a.candidateCue === cue)
 }
 
 const activeNow = computed<CandidateAnalysis | null>(() =>
@@ -43,8 +44,8 @@ const previewRisky = computed(() => {
   return !a.preservesLock || !a.clear || !a.onTime
 })
 
-function tier(a: CandidateAnalysis | undefined): 'safe' | 'conflict' | 'lock' | 'offtime' {
-  if (!a) return 'offtime'
+function tier(a: CandidateAnalysis | undefined): 'safe' | 'conflict' | 'lock' | 'offtime' | 'pending' {
+  if (!a) return 'pending'
   if (a.preservesLock && a.clear && a.onTime) return 'safe'
   if (!a.preservesLock) return 'lock'
   if (!a.onTime) return 'offtime'
@@ -56,6 +57,7 @@ const tierLabel: Record<string, string> = {
   conflict: '间距不足',
   lock: '破坏锁定',
   offtime: '超时',
+  pending: '待查',
 }
 
 const conflictPairText = computed(() => {
@@ -121,34 +123,36 @@ const lockIssueForCandidate = computed(
       <div class="sweep-meta">
         <div>
           <span class="meta-label">按时到位的整数起步拍</span>
-          <span class="meta-value" data-testid="ontime-count">{{ sweep.onTimeCues.length }} 个</span>
-          <span class="meta-sub">（0 – {{ sweep.onTimeCues[sweep.onTimeCues.length - 1] ?? '—' }} 拍）</span>
+          <span class="meta-value" data-testid="ontime-count">{{ sweep.plan.onTimeCues.length }} 个</span>
+          <span class="meta-sub">（0 – {{ sweep.plan.onTimeCues[sweep.plan.onTimeCues.length - 1] ?? '—' }} 拍）</span>
         </div>
         <div>
           <span class="meta-label">全部通过</span>
           <span class="meta-value safe" data-testid="safe-count">{{ sweep.safeCues.length }} 个</span>
+          <span v-if="!sweep.done" class="meta-sub" data-testid="verify-progress">已核验 {{ sweep.verifiedCount }} / {{ sweep.totalCount }}</span>
         </div>
       </div>
 
       <div class="grid-wrap">
         <div class="grid" role="listbox" aria-label="候选起步拍">
           <button
-            v-for="a in grid"
-            :key="a.candidateCue"
+            v-for="cue in grid"
+            :key="cue"
             type="button"
             class="cell"
-            :class="[tier(a), { active: a.candidateCue === activeCandidate, original: a.candidateCue === sweep.originalCue, recommended: a.candidateCue === recommended }]"
+            :class="[tier(analysis(cue)), { active: cue === activeCandidate, original: cue === sweep.plan.originalCue, recommended: cue === recommended }]"
             role="option"
-            :aria-selected="a.candidateCue === activeCandidate"
-            :aria-label="`第 ${a.candidateCue} 拍：${tierLabel[tier(a)]}${a.reason ? '，' + a.reason : ''}`"
-            :title="a.reason ?? `第 ${a.candidateCue} 拍起步 · 最小间距 ${formatMeters(a.minClearance)} @ 第 ${formatCue(a.minClearanceTime)} 拍`"
-            :data-testid="`candidate-${a.candidateCue}`"
-            @click="emit('select-candidate', a.candidateCue)"
+            :aria-selected="cue === activeCandidate"
+            :aria-label="`第 ${cue} 拍：${tierLabel[tier(analysis(cue))]}${analysis(cue)?.reason ? '，' + analysis(cue)!.reason : ''}`"
+            :title="analysis(cue)?.reason ?? (analysis(cue) ? `第 ${cue} 拍起步 · 最小间距 ${formatMeters(analysis(cue)!.minClearance)} @ 第 ${formatCue(analysis(cue)!.minClearanceTime)} 拍` : `第 ${cue} 拍 · 待查，暂不能预演`)"
+            :data-testid="`candidate-${cue}`"
+            @click="emit('select-candidate', cue)"
           >
-            <span class="cell-cue">{{ a.candidateCue }}</span>
+            <span class="cell-cue">{{ cue }}</span>
             <span class="cell-marks">
-              <i v-if="a.candidateCue === sweep.originalCue" class="mark original-mark" title="原起步拍">原</i>
-              <i v-if="a.candidateCue === recommended" class="mark rec-mark" title="系统建议">荐</i>
+              <i v-if="cue === sweep.plan.originalCue" class="mark original-mark" title="原起步拍">原</i>
+              <i v-if="cue === recommended" class="mark rec-mark" title="系统建议">荐</i>
+              <i v-if="!analysis(cue)" class="mark pending-mark" title="待查">…</i>
             </span>
           </button>
         </div>
@@ -158,17 +162,20 @@ const lockIssueForCandidate = computed(
         <span><i class="sw safe" /> 可换</span>
         <span><i class="sw conflict" /> 间距不足</span>
         <span><i class="sw lock" /> 破坏锁定</span>
-        <span><i class="sw offtime" /> 超时 / 不存在</span>
+        <span><i class="sw pending" /> 待查</span>
       </div>
 
       <div class="recommend" data-testid="recommendation">
         <template v-if="recommended !== null">
           <p class="rec-title">
             建议预演：<b>第 {{ recommended }} 拍起步</b>
-            <span v-if="recommended === sweep.originalCue" class="rec-tag">原拍即可</span>
-            <span v-else class="rec-tag">{{ recommended > sweep.originalCue ? '晚' : '早' }} {{ Math.abs(recommended - sweep.originalCue) }} 拍</span>
+            <span v-if="recommended === sweep.plan.originalCue" class="rec-tag">原拍即可</span>
+            <span v-else class="rec-tag">{{ recommended > sweep.plan.originalCue ? '晚' : '早' }} {{ Math.abs(recommended - sweep.plan.originalCue) }} 拍</span>
           </p>
-          <p class="rec-sub">{{ sweep.recommendedReason }}</p>
+          <p class="rec-sub">
+            {{ sweep.recommendedReason }}
+            <template v-if="!sweep.done">其余候选仍在核验，可继续拖拍轴、改排。</template>
+          </p>
           <div class="rec-actions">
             <button
               type="button"
@@ -190,6 +197,13 @@ const lockIssueForCandidate = computed(
             </button>
           </div>
         </template>
+        <template v-else-if="!sweep.done">
+          <p class="rec-title pending" data-testid="recommendation-pending">正在核验候选拍…</p>
+          <p class="rec-sub">
+            已核验 {{ sweep.verifiedCount }} / {{ sweep.totalCount }} 拍（原拍 → 晚拍 → 早拍）；
+            首个合格拍确定后立即开放预演，等待期间可继续拖拍轴、改排。
+          </p>
+        </template>
         <template v-else>
           <p class="rec-title warn">没有全部通过的起步拍</p>
           <p class="rec-sub">{{ sweep.recommendedReason }}</p>
@@ -197,40 +211,56 @@ const lockIssueForCandidate = computed(
       </div>
 
       <div
-        v-if="activeCandidate !== null && analysis(activeCandidate)"
+        v-if="activeCandidate !== null"
         class="detail"
         data-testid="candidate-detail"
       >
-        <div class="detail-head">
-          <span class="detail-cue">第 {{ activeCandidate }} 拍</span>
-          <span class="pill" :class="tier(analysis(activeCandidate))">
-            {{ tierLabel[tier(analysis(activeCandidate))] }}
-          </span>
-          <span class="detail-sub">
-            到位第 {{ analysis(activeCandidate)!.arrivalCue }} 拍 ·
-            全程最小间距 {{ formatMeters(analysis(activeCandidate)!.minClearance) }}
-          </span>
-        </div>
-        <p v-if="analysis(activeCandidate)!.reason" class="detail-reason">
-          {{ analysis(activeCandidate)!.reason }}
-        </p>
-        <ul v-if="analysis(activeCandidate)!.conflictSummaries.length" class="conflict-list">
-          <li v-for="(c, i) in analysis(activeCandidate)!.conflictSummaries.slice(0, 4)" :key="i">
-            <b>{{ c.aName }}</b> 与 <b>{{ c.bName }}</b>
-            · 第 {{ formatCue(c.time) }} 拍
-          </li>
-        </ul>
-        <div class="detail-actions">
-          <button
-            type="button"
-            class="btn"
-            data-testid="preview-selected"
-            :disabled="previewing"
-            @click="emit('preview', activeCandidate)"
-          >
-            预演此拍
-          </button>
-        </div>
+        <template v-if="analysis(activeCandidate)">
+          <div class="detail-head">
+            <span class="detail-cue">第 {{ activeCandidate }} 拍</span>
+            <span class="pill" :class="tier(analysis(activeCandidate))">
+              {{ tierLabel[tier(analysis(activeCandidate))] }}
+            </span>
+            <span class="detail-sub">
+              到位第 {{ analysis(activeCandidate)!.arrivalCue }} 拍 ·
+              全程最小间距 {{ formatMeters(analysis(activeCandidate)!.minClearance) }}
+            </span>
+          </div>
+          <p v-if="analysis(activeCandidate)!.reason" class="detail-reason">
+            {{ analysis(activeCandidate)!.reason }}
+          </p>
+          <ul v-if="analysis(activeCandidate)!.conflictSummaries.length" class="conflict-list">
+            <li v-for="(c, i) in analysis(activeCandidate)!.conflictSummaries.slice(0, 4)" :key="i">
+              <b>{{ c.aName }}</b> 与 <b>{{ c.bName }}</b>
+              · 第 {{ formatCue(c.time) }} 拍
+            </li>
+          </ul>
+          <div class="detail-actions">
+            <button
+              type="button"
+              class="btn"
+              data-testid="preview-selected"
+              :disabled="previewing"
+              @click="emit('preview', activeCandidate)"
+            >
+              预演此拍
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <div class="detail-head">
+            <span class="detail-cue">第 {{ activeCandidate }} 拍</span>
+            <span class="pill pending">待查</span>
+          </div>
+          <p class="detail-reason" data-testid="candidate-pending">
+            该拍尚未核验，暂不能预演；核验按「原拍 → 晚拍 → 早拍」顺序进行，结果出来后会自动更新。
+          </p>
+          <div class="detail-actions">
+            <button type="button" class="btn" data-testid="preview-selected" disabled>
+              预演此拍
+            </button>
+          </div>
+        </template>
       </div>
 
       <div v-if="previewing" class="preview-banner" data-testid="preview-banner">
@@ -457,6 +487,14 @@ select:focus {
 .cell.offtime {
   opacity: 0.35;
 }
+.cell.pending {
+  border-style: dashed;
+  opacity: 0.55;
+  cursor: pointer;
+}
+.cell.pending .cell-cue {
+  color: var(--muted);
+}
 .cell.original {
   outline: 1px solid rgba(239, 230, 205, 0.5);
   outline-offset: -3px;
@@ -498,6 +536,11 @@ select:focus {
   background: rgba(232, 176, 75, 0.3);
   color: #ffdfa3;
 }
+.pending-mark {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  letter-spacing: 0.05em;
+}
 .legend {
   display: flex;
   flex-wrap: wrap;
@@ -521,6 +564,7 @@ select:focus {
 .sw.conflict { background: rgba(226, 134, 107, 0.5); }
 .sw.lock { background: rgba(216, 196, 143, 0.35); }
 .sw.offtime { background: rgba(255, 255, 255, 0.12); }
+.sw.pending { background: rgba(255, 255, 255, 0.18); border: 1px dashed rgba(255, 255, 255, 0.35); box-sizing: border-box; }
 .recommend {
   border-radius: 11px;
   border: 1px solid rgba(232, 176, 75, 0.25);
@@ -535,6 +579,9 @@ select:focus {
 }
 .rec-title.warn {
   color: #e9a693;
+}
+.rec-title.pending {
+  color: #c3cdf0;
 }
 .rec-title b {
   font-family: var(--display);
@@ -611,6 +658,7 @@ select:focus {
 .pill.conflict { background: rgba(226, 134, 107, 0.16); color: #e9a693; }
 .pill.lock { background: rgba(216, 196, 143, 0.14); color: #d8c48f; }
 .pill.offtime { background: rgba(255, 255, 255, 0.06); color: var(--muted); }
+.pill.pending { background: rgba(255, 255, 255, 0.07); color: var(--muted); border: 1px dashed rgba(255, 255, 255, 0.25); }
 .detail-sub {
   font-size: 11px;
   color: var(--muted);

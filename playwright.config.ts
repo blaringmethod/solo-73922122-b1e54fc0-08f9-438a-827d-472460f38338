@@ -1,6 +1,8 @@
 import { defineConfig, devices } from '@playwright/test'
 
 const chromiumLibPath = process.env.PLAYWRIGHT_LD_LIBRARY_PATH
+// 本环境无法访问 Playwright 官方 CDN 时，可指向自备的 Chromium/Chrome 可执行文件。
+const chromiumExecutable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
 
 export default defineConfig({
   testDir: './e2e',
@@ -19,7 +21,10 @@ export default defineConfig({
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 1500, height: 1100 },
-        launchOptions: chromiumLibPath ? { env: { ...process.env, LD_LIBRARY_PATH: chromiumLibPath } } : {},
+        launchOptions: {
+          ...(chromiumLibPath ? { env: { ...process.env, LD_LIBRARY_PATH: chromiumLibPath } } : {}),
+          ...(chromiumExecutable ? { executablePath: chromiumExecutable } : {}),
+        },
       },
     },
   ],

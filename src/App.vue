@@ -1,12 +1,22 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import StageView from './components/StageView.vue'
 import RosterEditor from './components/RosterEditor.vue'
 import TimelinePanel from './components/TimelinePanel.vue'
 import SwapPanel from './components/SwapPanel.vue'
 import InspectorPanel from './components/InspectorPanel.vue'
-import { DEFAULT_CONFIG, checkSchedule, confirmCandidate, makeLock, sweepCandidates, validateAll } from './domain/engine'
-import type { CandidateSweep, ConfirmationResult } from './domain/engine'
+import {
+  DEFAULT_CONFIG,
+  SweepRunner,
+  checkSchedule,
+  cloneDancers,
+  confirmCandidate,
+  makeLock,
+  makeSweepContext,
+  planSweep,
+  validateAll,
+} from './domain/engine'
+import type { ConfirmationResult, ProgressiveSweep } from './domain/engine'
 import type { ClearanceConfig, Conflict, DancerSpec, LockSnapshot, Point } from './domain/types'
 import { demoDancers } from './domain/demo'
 
@@ -81,12 +91,53 @@ const sweepBlockedReason = computed(() => {
   return ''
 })
 
-const sweep = computed<CandidateSweep | null>(() => {
-  if (!selectedDancer.value) return null
-  if (!canCompute.value) return null
-  // 试换枚举针对「当前正式阵容」，若选中的人正被预演则以其试换对象为准。
-  return sweepCandidates(dancers.value, selectedId.value, config.value, lock.value)
-})
+/**
+ * 渐进候选表：逐拍核验，建议一开放即可预演，未查的拍显示待查。
+ * 核验分片让出事件循环，等待期间可继续拖拍轴、改排。
+ */
+const sweep = ref<ProgressiveSweep | null>(null)
+let sweepRunner: SweepRunner | null = null
+
+/** 测试钩子：?sweepPace=毫秒 可放慢每拍核验节奏，便于实测「全表未齐」状态。 */
+const sweepPace = (() => {
+  const raw = new URLSearchParams(window.location.search).get('sweepPace')
+  const v = raw === null ? 0 : Number(raw)
+  return Number.isFinite(v) && v > 0 ? Math.min(v, 2000) : 0
+})()
+
+function rebuildSweep() {
+  // 阵容、设置、锁段或试换对象有变：撤下旧候选，停止旧轮尚未开始的核验。
+  sweepRunner?.cancel()
+  sweepRunner = null
+  sweep.value = null
+  if (!selectedDancer.value || !canCompute.value) return
+  // 一轮之内以快照为准；此后再有改动会触发新一轮，本轮迟到结果自然作废。
+  const snapshot = cloneDancers(dancers.value)
+  const cfg: ClearanceConfig = { ...config.value }
+  const lk: LockSnapshot | null = lock.value
+    ? { throughCue: lock.value.throughCue, specs: cloneDancers(lock.value.specs) }
+    : null
+  const plan = planSweep(snapshot, selectedId.value, cfg)
+  if (!plan) return
+  const ctx = makeSweepContext(snapshot, selectedId.value, cfg, lk)
+  if (!ctx) return
+  const runner = new SweepRunner(
+    ctx,
+    plan,
+    (view) => {
+      // 只接受当前轮的结果；旧轮 emit 不会到达这里（cancel 后不再 emit）。
+      if (sweepRunner === runner) sweep.value = view
+    },
+    (step) => {
+      window.setTimeout(step, sweepPace)
+    },
+  )
+  sweepRunner = runner
+  runner.start()
+}
+
+watch([dancers, config, lock, selectedId], rebuildSweep, { immediate: true })
+onBeforeUnmount(() => sweepRunner?.cancel())
 
 watch(selectedId, () => {
   // 跨人查看时保留预演；切回预演对象则恢复其候选高亮。
@@ -195,6 +246,9 @@ function selectCandidate(c: number) {
 
 function startPreview(c: number) {
   if (!selectedDancer.value) return
+  // 未查的拍暂不能预演：候选必须已在当前轮核验出结论。
+  const verified = sweep.value?.analyses.some((a) => a.candidateCue === c)
+  if (!verified) return
   preview.value = { dancerId: selectedDancer.value.id, candidateCue: c }
   activeCandidate.value = c
   confirmation.value = null

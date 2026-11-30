@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { ClearanceConfig, DancerSpec, LockSnapshot, ScheduleCheck, ValidationIssue } from '../domain/types'
 import { formatCue as fmtCue, formatMeters, lockViolations } from '../domain/engine'
-import type { CandidateSweep, ConfirmationResult } from '../domain/types'
+import type { ConfirmationResult, ProgressiveSweep } from '../domain/types'
 import { arrivalCue } from '../domain/geometry'
 
 const props = defineProps<{
@@ -11,7 +11,7 @@ const props = defineProps<{
   lock: LockSnapshot | null
   issues: ValidationIssue[]
   baseCheck: ScheduleCheck
-  sweep: CandidateSweep | null
+  sweep: ProgressiveSweep | null
   preview: { dancerId: string; candidateCue: number } | null
   confirmation: ConfirmationResult | null
   cue: number
@@ -46,12 +46,9 @@ const lockDraft = computed({
 const formatCue = (t: number) => fmtCue(t)
 
 const baseConflicts = computed(() => props.baseCheck.conflicts)
-const previewConflicts = computed(() =>
-  props.preview
-    ? (props.sweep?.analyses.find((a) => a.candidateCue === props.preview!.candidateCue)?.conflicts ?? [])
-    : [],
-)
-const shownConflicts = computed(() => props.preview ? previewConflicts.value : baseConflicts.value)
+// 预演时的冲突由 currentCheck（预演阵容实时核验）给出，
+// 不依赖候选表进度，待查期间也不会闪变。
+const shownConflicts = computed(() => baseConflicts.value)
 
 function onBaseConfig(kind: 'minGap' | 'exitCue', e: Event) {
   const raw = (e.target as HTMLInputElement).value.trim()
@@ -184,7 +181,7 @@ const scheduleRows = computed(() =>
         </p>
         <div class="quick-actions">
           <button
-            v-for="cue in [sweep.originalCue, sweep.recommendedCue].filter((c): c is number => c !== null && c > (lock?.throughCue ?? -1))"
+            v-for="cue in [sweep.plan.originalCue, sweep.recommendedCue].filter((c): c is number => c !== null && c > (lock?.throughCue ?? -1))"
             :key="cue"
             type="button"
             class="btn subtle"

@@ -12,7 +12,9 @@ import type {
   DancerSpec,
   LockSnapshot,
   LockViolation,
+  ProgressiveSweep,
   ScheduleCheck,
+  SweepPlan,
   ValidationIssue,
 } from './types'
 import { clamp, dist, positionAt, validateDancer } from './geometry'
@@ -151,7 +153,7 @@ export function lockViolations(
 }
 
 export type { CandidateSweep, ConfirmationResult } from './types'
-export type { CandidateAnalysis } from './types'
+export type { CandidateAnalysis, ProgressiveSweep, SweepPlan } from './types'
 
 export interface PairClearance {
   aId: string
@@ -330,11 +332,239 @@ function recommendedReason(
   return `原拍不安全，且没有更晚的可行拍；早 ${-delta} 拍起步可避开冲突`
 }
 
+/** 候选是否同时满足锁定、按时与最小间距（即「合格」）。 */
+export function isSafeCandidate(a: CandidateAnalysis): boolean {
+  return a.preservesLock && a.lockIntact && a.clear && a.onTime
+}
+
+/**
+ * 核验顺序：原拍优先，其次晚于原拍的候选由近到远，最后早于原拍的候选由近到远。
+ * 与推荐优先级一致，因此「顺序核验中首个合格拍」就是最终建议。
+ */
+export function verificationOrder(originalCue: number, onTimeCues: number[]): number[] {
+  const later = onTimeCues.filter((c) => c > originalCue).sort((a, b) => a - b)
+  const earlier = onTimeCues.filter((c) => c < originalCue).sort((a, b) => b - a)
+  return onTimeCues.includes(originalCue)
+    ? [originalCue, ...later, ...earlier]
+    : [...later, ...earlier]
+}
+
+/**
+ * 生成一轮候选表的骨架：哪些整数起步拍能按时到位、按什么顺序核验。
+ * 骨架只依赖阵容与设置，不需要逐拍核验，可以立即给出。
+ */
+export function planSweep(
+  dancers: DancerSpec[],
+  targetId: string,
+  config: ClearanceConfig,
+): SweepPlan | null {
+  const target = dancers.find((d) => d.id === targetId)
+  if (!target) return null
+  if (!Number.isInteger(target.walkCues) || target.walkCues <= 0) return null
+  if (!Number.isInteger(config.exitCue)) return null
+  const maxCue = config.exitCue - target.walkCues
+  const onTimeCues: number[] = []
+  for (let cue = 0; cue <= maxCue; cue++) onTimeCues.push(cue)
+  return {
+    dancerId: targetId,
+    walkCues: target.walkCues,
+    originalCue: target.startCue,
+    onTimeCues,
+    order: verificationOrder(target.startCue, onTimeCues),
+  }
+}
+
+/**
+ * 一轮核验的上下文：阵容、设置与锁段的快照。
+ * 一轮之内输入固定不变；输入有变时应作废旧轮、用新快照开新一轮。
+ */
+export interface SweepContext {
+  dancers: DancerSpec[]
+  targetId: string
+  config: ClearanceConfig
+  lock: LockSnapshot | null
+  /** 锁定快照中试换对象本人的轨迹（未锁或无此人时为 null）。 */
+  snapshotTarget: DancerSpec | null
+  /** 除试换对象外，其余人的锁定段问题（与候选拍无关，一轮只算一次）。 */
+  lockRosterIssues: LockViolation[]
+}
+
+export function makeSweepContext(
+  dancers: DancerSpec[],
+  targetId: string,
+  config: ClearanceConfig,
+  lock: LockSnapshot | null,
+): SweepContext | null {
+  const target = dancers.find((d) => d.id === targetId)
+  if (!target) return null
+  const snapshotTarget = lock?.specs.find((s) => s.id === targetId) ?? null
+  const lockRosterIssues = lock
+    ? lockViolations(dancers, lock).filter((v) => v.dancerId !== targetId)
+    : []
+  return { dancers, targetId, config, lock, snapshotTarget, lockRosterIssues }
+}
+
+/**
+ * 核验单个候选起步拍：
+ *  1. 与锁定快照逐点比较，检查是否保住锁定段原轨迹；
+ *  2. 与当前阵容其他舞者做连续最小间距核验（含两拍之间）。
+ * 一轮候选表中每拍只核验一次；同一上下文下结果与整表 sweep 完全一致。
+ */
+export function analyzeCandidateCue(ctx: SweepContext, cue: number): CandidateAnalysis {
+  const { dancers, targetId, config, lock } = ctx
+  const target = dancers.find((d) => d.id === targetId)
+  if (!target) throw new Error(`试换对象 ${targetId} 不在阵容中`)
+  const candidate: DancerSpec = { ...target, startCue: cue }
+  const roster = dancers.map((d) => (d.id === targetId ? candidate : d))
+  const clearance = checkSchedule(roster, config)
+  const preservesLock =
+    !lock ||
+    (ctx.snapshotTarget
+      ? specEqualOnInterval(candidate, ctx.snapshotTarget, 0, lock.throughCue)
+      : false)
+  const lockIntact = ctx.lockRosterIssues.length === 0
+  let minClearance = Number.POSITIVE_INFINITY
+  let minClearanceTime = 0
+  for (const pair of pairClearances(roster, config.exitCue)) {
+    if (pair.minDistance < minClearance) {
+      minClearance = pair.minDistance
+      minClearanceTime = pair.time
+    }
+  }
+  if (!Number.isFinite(minClearance)) minClearance = 0
+  const summaries = conflictSummaries(clearance.conflicts, roster)
+  let reason: string | undefined
+  if (!preservesLock) {
+    reason = lock ? `会改动锁定段（第 0–${lock.throughCue} 拍）内的原轨迹` : undefined
+  } else if (!lockIntact) {
+    reason = '其他舞者的锁定段已被改动，需先恢复或重锁'
+  } else if (clearance.conflicts.length > 0) {
+    const c = summaries[0]
+    reason = `${c.aName} 与 ${c.bName} 在第 ${formatCue(c.time)} 拍间距不足`
+  }
+  return {
+    candidateCue: cue,
+    walkCues: target.walkCues,
+    arrivalCue: cue + target.walkCues,
+    preservesLock,
+    lockIntact,
+    clear: clearance.ok,
+    onTime: cue + target.walkCues <= config.exitCue,
+    conflicts: clearance.conflicts,
+    conflictSummaries: summaries,
+    minClearance,
+    minClearanceTime,
+    reason,
+  }
+}
+
+/**
+ * 由「已核验集合」推导候选表视图。
+ * 建议开放规则：按核验顺序找到首个合格拍，且顺序在它之前的候选都已被排除；
+ * 全部查完且没有合格拍时才标记无解（exhausted）。
+ */
+export function buildSweepView(
+  plan: SweepPlan,
+  verified: ReadonlyMap<number, CandidateAnalysis>,
+): ProgressiveSweep {
+  const analyses = [...verified.values()].sort((a, b) => a.candidateCue - b.candidateCue)
+  const pendingCues = plan.onTimeCues.filter((c) => !verified.has(c))
+  const done = pendingCues.length === 0
+  const safeCues = analyses.filter(isSafeCandidate).map((a) => a.candidateCue)
+
+  let recommendedCue: number | null = null
+  for (const cue of plan.order) {
+    const a = verified.get(cue)
+    if (!a) break // 顺序在前的候选尚未排除，建议不能提前开放
+    if (isSafeCandidate(a)) {
+      recommendedCue = cue
+      break
+    }
+  }
+  const exhausted = done && recommendedCue === null
+
+  let reason: string
+  if (plan.onTimeCues.length === 0) {
+    reason = '行走拍数已超过收队拍，没有任何起步拍能按时到位'
+  } else if (recommendedCue !== null) {
+    reason = recommendedReason(verified.get(recommendedCue)!, plan.originalCue)
+  } else if (exhausted) {
+    reason = recommendedReason(null, plan.originalCue)
+  } else {
+    reason = '正在按「原拍 → 晚拍 → 早拍」顺序核验候选，首个合格拍确定后即可预演'
+  }
+
+  return {
+    plan,
+    analyses,
+    pendingCues,
+    verifiedCount: analyses.length,
+    totalCount: plan.onTimeCues.length,
+    done,
+    recommendedCue,
+    recommendedReason: reason,
+    safeCues,
+    exhausted,
+  }
+}
+
+/** 调度下一拍核验的方式；默认让出事件循环，界面保持可拖可改。 */
+export type SweepSchedule = (step: () => void) => void
+
+/**
+ * 渐进核验器：按 plan.order 逐拍核验，每核验一拍就 emit 一次最新视图。
+ * - 一轮内每拍只核验一次；
+ * - cancel() 后，尚未开始的核验不再执行，已完成但未提交的迟到结果直接丢弃；
+ * - 建议拍一旦开放即包含在视图里，其余候选继续核验。
+ */
+export class SweepRunner {
+  private verified = new Map<number, CandidateAnalysis>()
+  private cancelled = false
+  private started = false
+
+  constructor(
+    private ctx: SweepContext,
+    private plan: SweepPlan,
+    private emit: (view: ProgressiveSweep) => void,
+    private schedule: SweepSchedule = (step) => {
+      setTimeout(step, 0)
+    },
+  ) {}
+
+  start(): void {
+    if (this.started) return
+    this.started = true
+    this.emitView()
+    if (this.plan.onTimeCues.length > 0) this.schedule(this.step)
+  }
+
+  cancel(): void {
+    this.cancelled = true
+  }
+
+  private step = (): void => {
+    if (this.cancelled) return // 旧轮尚未开始的核验就此停止
+    const next = this.plan.order.find((c) => !this.verified.has(c))
+    if (next === undefined) return
+    const analysis = analyzeCandidateCue(this.ctx, next)
+    if (this.cancelled) return // 迟到结果丢弃，不再写回
+    this.verified.set(next, analysis)
+    this.emitView()
+    if (this.verified.size < this.plan.onTimeCues.length) this.schedule(this.step)
+  }
+
+  private emitView(): void {
+    if (this.cancelled) return
+    this.emit(buildSweepView(this.plan, this.verified))
+  }
+}
+
 /**
  * 为指定舞者枚举 [0, exitCue - walkCues] 内的所有整数起步拍。
  * 每个候选都会：
  *  1. 与锁定快照逐点比较，检查是否保住锁定段原轨迹；
  *  2. 与当前阵容其他舞者做连续最小间距核验（含两拍之间）。
+ * 与渐进核验（SweepRunner）共用同一套单拍逻辑，补齐后结果一致。
  */
 export function sweepCandidates(
   dancers: DancerSpec[],
@@ -342,17 +572,13 @@ export function sweepCandidates(
   config: ClearanceConfig,
   lock: LockSnapshot | null,
 ): CandidateSweep | null {
-  const target = dancers.find((d) => d.id === targetId)
-  if (!target) return null
-  if (!Number.isInteger(target.walkCues) || target.walkCues <= 0) return null
-  if (!Number.isInteger(config.exitCue)) return null
-
-  const maxCue = config.exitCue - target.walkCues
-  if (maxCue < 0) {
+  const plan = planSweep(dancers, targetId, config)
+  if (!plan) return null
+  if (plan.onTimeCues.length === 0) {
     return {
       dancerId: targetId,
-      walkCues: target.walkCues,
-      originalCue: target.startCue,
+      walkCues: plan.walkCues,
+      originalCue: plan.originalCue,
       onTimeCues: [],
       analyses: [],
       safeCues: [],
@@ -360,73 +586,20 @@ export function sweepCandidates(
       recommendedReason: '行走拍数已超过收队拍，没有任何起步拍能按时到位',
     }
   }
-
-  const snapshotTarget = lock?.specs.find((s) => s.id === targetId) ?? null
-  const lockRosterIssues = lock
-    ? lockViolations(
-        dancers.map((d) => (d.id === targetId ? { ...d } : d)),
-        lock,
-      ).filter((v) => v.dancerId !== targetId)
-    : []
-
-  const analyses: CandidateAnalysis[] = []
-  for (let cue = 0; cue <= maxCue; cue++) {
-    const candidate: DancerSpec = { ...target, startCue: cue }
-    const roster = dancers.map((d) => (d.id === targetId ? candidate : d))
-    const clearance = checkSchedule(roster, config)
-    const preservesLock =
-      !lock || (snapshotTarget ? specEqualOnInterval(candidate, snapshotTarget, 0, lock.throughCue) : false)
-    const lockIntact = lockRosterIssues.length === 0
-    let minClearance = Number.POSITIVE_INFINITY
-    let minClearanceTime = 0
-    for (const pair of pairClearances(roster, config.exitCue)) {
-      if (pair.minDistance < minClearance) {
-        minClearance = pair.minDistance
-        minClearanceTime = pair.time
-      }
-    }
-    if (!Number.isFinite(minClearance)) minClearance = 0
-    const summaries = conflictSummaries(clearance.conflicts, roster)
-    let reason: string | undefined
-    if (!preservesLock) {
-      reason = lock
-        ? `会改动锁定段（第 0–${lock.throughCue} 拍）内的原轨迹`
-        : undefined
-    } else if (!lockIntact) {
-      reason = '其他舞者的锁定段已被改动，需先恢复或重锁'
-    } else if (clearance.conflicts.length > 0) {
-      const c = summaries[0]
-      reason = `${c.aName} 与 ${c.bName} 在第 ${formatCue(c.time)} 拍间距不足`
-    }
-    analyses.push({
-      candidateCue: cue,
-      walkCues: target.walkCues,
-      arrivalCue: cue + target.walkCues,
-      preservesLock,
-      lockIntact,
-      clear: clearance.ok,
-      onTime: cue + target.walkCues <= config.exitCue,
-      conflicts: clearance.conflicts,
-      conflictSummaries: summaries,
-      minClearance,
-      minClearanceTime,
-      reason,
-    })
-  }
-
-  const safe = analyses.filter(
-    (a) => a.preservesLock && a.lockIntact && a.clear && a.onTime,
-  )
-  const recommended = chooseRecommended(safe, target.startCue)
+  const ctx = makeSweepContext(dancers, targetId, config, lock)
+  if (!ctx) return null
+  const analyses = plan.onTimeCues.map((cue) => analyzeCandidateCue(ctx, cue))
+  const safe = analyses.filter(isSafeCandidate)
+  const recommended = chooseRecommended(safe, plan.originalCue)
   return {
     dancerId: targetId,
-    walkCues: target.walkCues,
-    originalCue: target.startCue,
-    onTimeCues: analyses.filter((a) => a.onTime).map((a) => a.candidateCue),
+    walkCues: plan.walkCues,
+    originalCue: plan.originalCue,
+    onTimeCues: plan.onTimeCues,
     analyses,
     safeCues: safe.map((a) => a.candidateCue),
     recommendedCue: recommended?.candidateCue ?? null,
-    recommendedReason: recommendedReason(recommended, target.startCue),
+    recommendedReason: recommendedReason(recommended, plan.originalCue),
   }
 }
 

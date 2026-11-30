@@ -3,6 +3,11 @@
 Vite + TypeScript + Vue 3 的群舞换位试排页：录入舞者起终点与步拍，锁定已定正式走位，
 逐拍试换起步拍，用连续时间核验最小间距，预演确认后才改动排期。
 
+候选拍**渐进核验**：选定试换对象后立即给出候选表骨架，再按「原拍 → 晚拍（近→远）
+→ 早拍（近→远）」的顺序逐拍核验；首个合格拍一确定就开放建议预演，其余候选继续补查，
+未查的拍显示「待查」且暂不能预演；等待期间可继续拖拍轴、改排——阵容、设置、锁段或
+试换对象有变时，旧候选立即撤下，旧轮尚未开始的核验停止、迟到结果丢弃。
+
 核心业务逻辑在 `src/domain/engine.ts`，不依赖 Vue，可独立单测。
 
 ## 启动
@@ -22,12 +27,16 @@ docker compose up --build
 npm ci
 npm run dev        # http://localhost:5173
 npm run build      # vue-tsc 类型检查 + vite 构建
-npm test           # 领域层单测（19 项）
-npm run e2e        # Playwright 端到端（7 项，自动起 dev server）
+npm test           # 领域层单测（31 项）
+npm run e2e        # Playwright 端到端（11 项，自动起 dev server）
 ```
 
 Playwright 首次需 `npx playwright install chromium`。若系统缺少 Chromium 运行库，
-可通过 `PLAYWRIGHT_LD_LIBRARY_PATH` 指向自备的库目录。
+可通过 `PLAYWRIGHT_LD_LIBRARY_PATH` 指向自备的库目录；若无法访问 Playwright 官方
+CDN，可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指向自备的 Chromium/Chrome 可执行文件。
+
+页面支持测试钩子 `?sweepPace=毫秒`：放慢每拍核验节奏，便于观察/实测「全表未齐」
+时的待查、建议开放与改排撤轮行为；默认 0，不影响正常使用。
 
 ## 功能
 
@@ -39,14 +48,20 @@ Playwright 首次需 `npx playwright install chromium`。若系统缺少 Chromiu
   每个舞者显示行走窗口，虚线为试换前窗口，红旗标出冲突时刻。
 - **锁定正式走位**：可锁到 0–32 的任意整拍（或「当前整拍」）。锁定拍以内，
   每个舞者的轨迹逐点固定；任何录入改动都会在「间距与锁定」里指出是谁、在哪一拍偏离。
-- **单人试换起步拍**：选定一人，枚举 0 到 `收队拍 − 行走拍数` 的全部整数起步拍，
-  每个候选同时核对：
+- **单人试换起步拍（渐进核验）**：选定一人，枚举 0 到 `收队拍 − 行走拍数` 的全部整数起步拍。
+  候选表骨架（哪些拍、核验顺序）立即出现，随后逐拍核验，每拍同时核对：
   1. **锁定**：候选在锁定段内是否与锁定快照逐点一致；
   2. **连续间距**：全阵容在 0–收队拍内任意两人任意时刻（含走动、等候、拍与拍之间）
      是否都 ≥ 最小间距。
   不合格候选给出原因（例如「沈青 与 陆白 在第 13.26 拍间距不足」）。
-- **建议**：优先原拍；原拍不安全时优先给出最接近的**晚走**候选（贴合「晚几拍走」场景）；
-  无晚走可行拍才退到早走。
+- **建议尽早开放**：核验按「原拍 → 晚拍（近→远）→ 早拍（近→远）」顺序进行；
+  某拍合格且顺序在它之前的候选都已排除，即开放建议预演，其余候选继续补查。
+  原拍合格时建议立即可点；全部查完且没有合格拍才报无解。
+  一轮候选表中每拍只核验一次，补齐后的分级、间距与冲突拍与整表核验完全一致。
+- **待查状态**：未核验的拍显示「待查」（虚线格），可查看但暂不能预演；
+  核验进度（已查 x / y）实时显示在候选表上方。
+- **变化即撤轮**：阵容、最小间距/收队拍、锁定段或试换对象有任何变化，
+  旧候选表立即撤下，旧轮尚未开始的核验停止，迟到结果直接丢弃，按最新状态开新一轮。
 - **预演再确认**：点「预演建议/预演此拍」进入预演，舞台显示试换后的站位与虚线路线，
   正式数据不变。预演期间可继续改排他人、延长锁定段；若复检转为不合格，横幅会提示。
 - **确认按最新状态重查**：确认时以最新正式走位与最新锁定范围重新核验。
@@ -56,34 +71,50 @@ Playwright 首次需 `npx playwright install chromium`。若系统缺少 Chromiu
 
 ## 测试实测
 
-`npm test`：19/19 通过。覆盖匀速插值、半拍穿插、到位后等候被穿过、锁定一致性、
+`npm test`：31/31 通过。覆盖匀速插值、半拍穿插、到位后等候被穿过、锁定一致性、
 候选枚举边界（0–22 共 23 个按时拍）、晚走优先、确认时他人改排 / 锁定延长的重查、
-退回原起步拍、输入校验。
+退回原起步拍、输入校验；渐进核验另覆盖：核验顺序（原拍 → 晚拍近远 → 早拍近远）、
+单拍核验与整表 sweep 逐字段一致、建议「前面都排除才开放」规则、原拍合格立即开放、
+一轮内每拍只核验一次、cancel 后停止未开始的核验并丢弃迟到结果、全部查完才报无解。
 
-`npm run e2e`：7/7 通过。覆盖初始迎面冲突、拖动拍轴与锁定当前整拍、锁定后候选分层、
+`npm run e2e`：11/11 通过。覆盖初始迎面冲突、拖动拍轴与锁定当前整拍、锁定后候选分层、
 预演取消不改正式数据、预演→确认成功、预演期间改排他人→确认驳回并发起冲突两人时刻、
-预演期间延长锁定→确认驳回、非法录入拦截、半拍穿插检测。
+预演期间延长锁定→确认驳回、非法录入拦截、半拍穿插检测；渐进核验另覆盖：
+全表未齐时建议一开放即可预演、未查拍待查且不能预演、等待期间拖拍轴与改排
+（改排撤下旧候选重查、预演保留）、原拍合格时建议立即可点、全部查完才报无解、
+切换试换对象撤下旧候选。
 
-生产构建另经 nginx 静态服务冒烟：`/`、`/healthz`、SPA 回退均 200，
-「锁定 8 → 预演 12 → 确认」返回 ok 且起步拍写为 12、冲突清零。
+生产构建另经静态服务冒烟（`node scripts/serve-dist.mjs 8080`，行为与 `docker/nginx.conf`
+一致）：`/`、`/healthz`、SPA 回退均 200；在此服务上对 `http://127.0.0.1:8080`
+（与 Compose 端口映射一致）跑通全部 11 项 e2e，含「全表未齐时预演和改排」实测。
 
 ## 已知限制
 
-- 本环境无 Docker daemon 权限（无 root、`unshare` 被禁），Compose 文件已用
-  `docker compose config` 校验通过，但**未能实际 `docker compose up` 起容器**；
-  已在本地用等价的 nginx 配置服务 `dist/` 并跑通核心流程。
+- 本环境无 Docker（无 docker/podman 命令、无 root），**未能实际 `docker compose up`
+  起容器**；已用与容器内相同的构建命令（`npm run build`）产出 `dist/`，并用行为等价于
+  `docker/nginx.conf` 的静态服务（`scripts/serve-dist.mjs`，含 `/healthz` 与 SPA 回退）
+  在 Compose 映射端口 8080 上完成实测，结果见上节。
+- 本环境无法访问 Playwright 官方 CDN，e2e 使用 Chrome for Testing（
+  `PLAYWRIGHT_CHROMIUM_EXECUTABLE`）+ 自备 Debian 运行库目录
+  （`PLAYWRIGHT_LD_LIBRARY_PATH`）跑通；在正常网络环境下 `npx playwright install chromium`
+  即可，无需这些变量。
 - 间距按舞者视为质点计算；未考虑身体半径 / 手臂长度，可把最小间距设为实际所需包络。
 - 舞台为平面直角坐标，不支持曲线或变速；每人均为单一匀速直线段。
 - 预演期间若改动了正在试换的舞者本人，预演会自动取消（避免候选与当前起点/步数不一致）。
+- 渐进核验在主线程分片执行（每片让出事件循环），候选规模受「收队拍 ≤ 32」限制，
+  单拍核验为毫秒级，未引入 Web Worker；若未来放宽拍数上限或加入更重的核验，可平移到
+  Worker，领域层 `SweepRunner` 的调度接口不变。
 
 ## 结构
 
 ```
-src/domain/types.ts     类型与常量
+src/domain/types.ts     类型与常量（含渐进核验的 SweepPlan / ProgressiveSweep）
 src/domain/geometry.ts  位置插值、输入校验
-src/domain/engine.ts    连续最小间距、锁定一致性、候选枚举、确认重查
+src/domain/engine.ts    连续最小间距、锁定一致性、候选枚举、确认重查、
+                        核验顺序 / 单拍核验 / SweepRunner 渐进核验器
 src/domain/demo.ts      示例阵容（沈青 × 陆白 迎面交叉）
 src/components/         StageView / RosterEditor / TimelinePanel / SwapPanel / InspectorPanel
-tests/                  领域层单测
-e2e/                    Playwright 端到端
+scripts/serve-dist.mjs  与 docker/nginx.conf 等价的 dist/ 静态服务（本机冒烟用）
+tests/                  领域层单测（engine.test.ts / sweep.test.ts）
+e2e/                    Playwright 端到端（rehearsal.spec.ts / progressive.spec.ts）
 ```
